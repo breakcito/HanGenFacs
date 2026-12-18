@@ -1,0 +1,140 @@
+name: deploy
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: deploy-HanGenFacs-prod
+  cancel-in-progress: false
+
+env:
+  VPS_HOST: 169.58.21.241
+  VPS_USER: deploy
+  VPS_DEPLOY_PATH: /srv/getfacs/incoming
+
+jobs:
+  ci:
+    name: ci
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: 'npm'
+      - name: Install dependencies
+        run: npm ci
+      - name: Run unit tests
+        run: npm test
+
+  build:
+    name: build
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    outputs:
+      sha: ${{ steps.commit.outputs.sha }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Resolve SHA
+        id: commit
+        run: echo "sha=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+      - name: Package
+        env:
+          SHA: ${{ steps.commit.outputs.sha }}
+        run: |
+          set -euo pipefail
+          out="${RUNNER_TEMP}/getfacs-release"
+          mkdir -p "$out"
+          archive="getfacs-${SHA}.tar.gz"
+          tar -czf "${out}/${archive}" \
+            --exclude='./node_modules' \
+            --exclude='./.git' \
+            --exclude='./.env' \
+            --exclude='./playwright-report' \
+            --exclude='./test-results' \
+            .
+          ( cd "$out" && sha256sum "$archive" > "${archive}.sha256" )
+      - name: Verify archive
+        env:
+          SHA: ${{ steps.commit.outputs.sha }}
+        run: |
+          set -euo pipefail
+          out="${RUNNER_TEMP}/getfacs-release"
+          archive="getfacs-${SHA}.tar.gz"
+          listing="$(tar -tzf "${out}/${archive}")"
+          if printf '%s\n' "$listing" | grep -Eq '^\./(node_modules|\.git|\.env|playwright-report|test-results)(/|$)'; then
+            echo "ERROR: el tarball contiene rutas prohibidas" >&2
+            exit 1
+          fi
+          printf '%s\n' "$listing" | grep -q '^\./src/server\.js$' || { echo "ERROR: falta src/server.js" >&2; exit 1; }
+          printf '%s\n' "$listing" | grep -q '^\./package-lock\.json$' || { echo "ERROR: falta package-lock.json" >&2; exit 1; }
+      - uses: actions/upload-artifact@v4
+        with:
+          name: getfacs-${{ steps.commit.outputs.sha }}
+          path: ${{ runner.temp }}/getfacs-release/
+          if-no-files-found: error
+          retention-days: 7
+
+  deploy:
+    name: deploy
+    needs: build
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: getfacs-${{ needs.build.outputs.sha }}
+          path: ${{ runner.temp }}/release
+      - name: SSH
+        env:
+          VPS_SSH_PRIVATE_KEY: ${{ secrets.VPS_SSH_PRIVATE_KEY }}
+        run: |
+          set -euo pipefail
+          mkdir -p ~/.ssh && chmod 700 ~/.ssh
+          printf '%s\n' "$VPS_SSH_PRIVATE_KEY" > ~/.ssh/id_ed25519
+          chmod 600 ~/.ssh/id_ed25519
+          printf 'Host vps\n  HostName %s\n  User %s\n  IdentityFile ~/.ssh/id_ed25519\n  IdentitiesOnly yes\n  StrictHostKeyChecking accept-new\n' \
+            "$VPS_HOST" "$VPS_USER" > ~/.ssh/config
+          chmod 600 ~/.ssh/config
+      - name: Upload
+        env:
+          SHA: ${{ needs.build.outputs.sha }}
+        run: |
+          set -euo pipefail
+          d="${RUNNER_TEMP}/release"
+          a="getfacs-${SHA}.tar.gz"
+          scp -o BatchMode=yes -o StrictHostKeyChecking=accept-new \
+            "${d}/${a}" "${d}/${a}.sha256" \
+            "${VPS_USER}@${VPS_HOST}:${VPS_DEPLOY_PATH}/"
+      - name: Deploy
+        env:
+          SHA: ${{ needs.build.outputs.sha }}
+        run: |
+          set -euo pipefail
+          ssh -o BatchMode=yes -o StrictHostKeyChecking=accept-new \
+            "${VPS_USER}@${VPS_HOST}" \
+            "sudo -n /usr/local/sbin/getfacs-deploy ${SHA}"
+      - name: Health check
+        env:
+          HEALTH_URL: https://getfacs.blacksilver.pe/health
+        run: |
+          set -euo pipefail
+          for _ in $(seq 1 10); do
+            curl -fsS --max-time 10 "$HEALTH_URL" > /dev/null && { echo "health OK"; exit 0; }
+            sleep 3
+          done
+          echo "health FAILED: $HEALTH_URL" >&2
+          exit 1
