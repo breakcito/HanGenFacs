@@ -61,14 +61,26 @@ async function detectCaptcha(page) {
         throw new SunatError('captcha_required', CAPTCHA_MESSAGE);
       }
 
-      for (const selector of CAPTCHA_SELECTORS) {
-        const loc = ctx.locator(selector).first();
-        if ((await loc.count()) > 0) {
-          const visible = await loc.isVisible().catch(() => false);
-          if (visible || selector.includes('recaptcha') || selector.includes('hcaptcha')) {
-            throw new SunatError('captcha_required', CAPTCHA_MESSAGE);
+      const hasCaptcha = await ctx.evaluate((selectors) => {
+        for (const sel of selectors) {
+          const el = document.querySelector(sel);
+          if (!el) continue;
+          const style = window.getComputedStyle(el);
+          const visible =
+            style.display !== 'none' &&
+            style.visibility !== 'hidden' &&
+            (el.offsetParent !== null ||
+              style.position === 'fixed' ||
+              el.getClientRects().length > 0);
+          if (visible || sel.includes('recaptcha') || sel.includes('hcaptcha')) {
+            return true;
           }
         }
+        return false;
+      }, CAPTCHA_SELECTORS);
+
+      if (hasCaptcha) {
+        throw new SunatError('captcha_required', CAPTCHA_MESSAGE);
       }
     } catch (err) {
       if (err instanceof SunatError) throw err;

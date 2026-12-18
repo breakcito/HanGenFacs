@@ -54,7 +54,7 @@ async function openConsultaScreen(page, doc) {
     : [CPE_GEM_MENU_ID, CPE_SOL_MENU_ID];
 
   if (await clickMenuById(page, orderedIds)) {
-    await page.waitForTimeout(1500);
+    await page.waitForTimeout(250);
     await dismissModals(page);
     await detectCaptcha(page);
     return true;
@@ -63,7 +63,7 @@ async function openConsultaScreen(page, doc) {
   for (const path of CPE_MENU_PATHS) {
     const ok = await clickMenuPath(page, path);
     if (ok) {
-      await page.waitForTimeout(1200);
+      await page.waitForTimeout(250);
       await dismissModals(page);
       await detectCaptcha(page);
       return true;
@@ -82,7 +82,7 @@ async function waitForDojoReady(page, ctx, timeoutMs = 15000) {
       return true;
     }
     await detectCaptcha(page);
-    await page.waitForTimeout(300);
+    await page.waitForTimeout(200);
   }
   return false;
 }
@@ -106,7 +106,7 @@ async function findConsultaFrame(page, timeoutMs = 15000) {
       }
     }
     await detectCaptcha(page);
-    await page.waitForTimeout(350);
+    await page.waitForTimeout(200);
   }
   return null;
 }
@@ -122,17 +122,17 @@ async function selectRecibidosOption(ctx, page, typeCode) {
   const arrow = ctx.locator('#widget_criterio\\.tipoConsulta .dijitArrowButtonInner, .dijitDownArrowButton').first();
   if ((await arrow.count().catch(() => 0)) > 0 && (await arrow.isVisible().catch(() => false))) {
     await arrow.click({ timeout: 4000 }).catch(() => {});
-    await page.waitForTimeout(300);
+    await page.waitForTimeout(150);
     const menuItem = ctx.locator(`.dijitMenuItem:has-text("${targetMenuLabel}")`).first();
     if ((await menuItem.count().catch(() => 0)) > 0) {
       await menuItem.click({ timeout: 4000 }).catch(() => {});
-      await page.waitForTimeout(400);
+      await page.waitForTimeout(200);
       return true;
     }
     const fallbackItem = ctx.locator('.dijitMenuItem:has-text("Recibid")').first();
     if ((await fallbackItem.count().catch(() => 0)) > 0) {
       await fallbackItem.click({ timeout: 4000 }).catch(() => {});
-      await page.waitForTimeout(400);
+      await page.waitForTimeout(200);
       return true;
     }
   }
@@ -266,8 +266,8 @@ function parseGemTextareaResponse(html) {
 }
 
 async function parseGemPopupDocument(popup, doc, gridMeta) {
-  await popup.waitForLoadState('domcontentloaded').catch(() => {});
-  await popup.waitForTimeout(1000);
+  await popup.waitForLoadState('domcontentloaded', { timeout: 5000 }).catch(() => {});
+  await popup.waitForTimeout(250);
 
   const extracted = await popup.evaluate(() => {
     const bodyText = document.body.innerText || '';
@@ -364,9 +364,18 @@ async function parseGemPopupDocument(popup, doc, gridMeta) {
  * Reuses the active authenticated SOL session on `page`.
  * @param {import('@playwright/test').Page} page
  * @param {{ supplier_ruc: string, type_code: string, series: string, correlative: string, issue_date?: string }} doc
+ * @param {Record<string, number> | null} [timingsOut]
  */
-async function strategyCpeRecibidos(page, doc) {
+async function strategyCpeRecibidos(page, doc, timingsOut = null) {
+  const recordTiming = (key, startMs) => {
+    if (timingsOut && typeof timingsOut === 'object') {
+      timingsOut[key] = Date.now() - startMs;
+    }
+  };
+
+  const openStart = Date.now();
   const opened = await openConsultaScreen(page, doc);
+  recordTiming('open_ms', openStart);
   if (!opened) {
     throw new SunatError(
       'sunat_unavailable',
@@ -374,7 +383,9 @@ async function strategyCpeRecibidos(page, doc) {
     );
   }
 
+  const frameStart = Date.now();
   const ctx = await findConsultaFrame(page);
+  recordTiming('frame_ms', frameStart);
   if (!ctx) {
     throw new SunatError(
       'sunat_unavailable',
@@ -382,7 +393,11 @@ async function strategyCpeRecibidos(page, doc) {
     );
   }
 
+  const dojoStart = Date.now();
   await waitForDojoReady(page, ctx);
+  recordTiming('dojo_ms', dojoStart);
+
+  const formStart = Date.now();
   await selectRecibidosOption(ctx, page, doc.type_code);
   await selectDocumentTypeIfPresent(ctx, doc.type_code);
 
@@ -433,6 +448,7 @@ async function strategyCpeRecibidos(page, doc) {
     ],
     doc.correlative
   );
+  recordTiming('form_ms', formStart);
 
   let gemGridPayload = null;
   const onResponse = async (res) => {
@@ -453,6 +469,7 @@ async function strategyCpeRecibidos(page, doc) {
   page.on('response', onResponse);
 
   try {
+    const searchStart = Date.now();
     const searchBtnSelectors = [
       '[id="criterio.btnContinuar"]',
       'button:has-text("Buscar")',
@@ -491,8 +508,9 @@ async function strategyCpeRecibidos(page, doc) {
       if (hasViewLink || (gemGridPayload && gemGridPayload.rows.length === 0) || hasTableRows) {
         if (hasViewLink || (gemGridPayload && gemGridPayload.rows.length === 0)) break;
       }
-      await page.waitForTimeout(350);
+      await page.waitForTimeout(200);
     }
+    recordTiming('search_ms', searchStart);
 
     if (gemGridPayload && gemGridPayload.rows.length === 0) {
       throw new SunatError(
@@ -517,13 +535,16 @@ async function strategyCpeRecibidos(page, doc) {
         ctx.locator(`a[onclick*="consultaFactura.view('${matchedIdx}')"]`).first();
       const clickLoc = (await targetLink.count().catch(() => 0)) > 0 ? targetLink : viewLinks.first();
 
+      const popupStart = Date.now();
       const browserCtx = page.context();
       const [popup] = await Promise.all([
         browserCtx.waitForEvent('page', { timeout: 10000 }),
         clickLoc.click({ timeout: 5000 }),
       ]);
       try {
-        return await parseGemPopupDocument(popup, doc, gridRows[matchedIdx]);
+        const res = await parseGemPopupDocument(popup, doc, gridRows[matchedIdx]);
+        recordTiming('popup_ms', popupStart);
+        return res;
       } finally {
         await popup.close().catch(() => {});
       }
@@ -579,6 +600,7 @@ async function strategyCpeRecibidos(page, doc) {
       );
     }
 
+    const downloadStart = Date.now();
     const timeoutMs = Number(process.env.GETFACS_TIMEOUT_MS || 20000);
     const [download] = await Promise.all([
       page.waitForEvent('download', { timeout: timeoutMs }),
@@ -586,7 +608,9 @@ async function strategyCpeRecibidos(page, doc) {
     ]);
 
     const rawBytes = await readDownloadIntoMemory(download);
-    return parseUblDocument(rawBytes);
+    const parsed = parseUblDocument(rawBytes);
+    recordTiming('download_ms', downloadStart);
+    return parsed;
   } finally {
     page.off('response', onResponse);
   }

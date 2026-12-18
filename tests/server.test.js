@@ -5,6 +5,7 @@ const assert = require('node:assert/strict');
 const zlib = require('node:zlib');
 const { startServer } = require('../src/server');
 const { SunatError } = require('../src/sunat/errors');
+const { lookupDocument } = require('../src/sunat/lookupOrchestrator');
 
 function buildSingleXmlZip(fileName, xmlText) {
   const nameBuf = Buffer.from(fileName, 'utf8');
@@ -260,4 +261,107 @@ test('POST /api/v1/documents/lookup validates payload (422), maps SunatErrors, e
   } finally {
     await srv.close();
   }
+});
+
+test('lookupDocument auto mode tries cpe_recibidos first, returns timings_ms, and falls back to gre_wizard on not_found', async () => {
+  const createFakeBrowser = (routeHandlers) => {
+    let contextClosed = false;
+    let browserClosed = false;
+    return {
+      isClosed: () => browserClosed,
+      isContextClosed: () => contextClosed,
+      async newContext() {
+        return {
+          async route(_pattern, handler) {
+            routeHandlers.push(handler);
+          },
+          async newPage() {
+            return {};
+          },
+          async close() {
+            contextClosed = true;
+          },
+        };
+      },
+      async close() {
+        browserClosed = true;
+      },
+    };
+  };
+
+  const creds = { ruc: '20123456789', sol_user: 'USER', sol_pass: 'PASS' };
+  const doc = { supplier_ruc: '20555111222', type_code: '01', series: 'F001', correlative: '10' };
+
+  // 1. CPE Recibidos succeeds immediately without calling GRE Wizard.
+  const routeHandlers1 = [];
+  const browser1 = createFakeBrowser(routeHandlers1);
+  const calls1 = [];
+  const res1 = await lookupDocument(
+    { credentials: creds, document: doc, strategy: 'auto' },
+    {
+      browserFactory: async () => browser1,
+      loginFn: async () => { calls1.push('login'); },
+      cpeFn: async () => {
+        calls1.push('cpe');
+        return { document_number: 'F001-10', items: [] };
+      },
+      greFn: async () => {
+        calls1.push('gre');
+        return { document_number: 'F001-10', items: [] };
+      },
+    }
+  );
+  assert.deepEqual(calls1, ['login', 'cpe']);
+  assert.equal(res1.strategy_used, 'cpe_recibidos');
+  assert.equal(typeof res1.timings_ms.context_ms, 'number');
+  assert.equal(typeof res1.timings_ms.login_ms, 'number');
+  assert.equal(typeof res1.timings_ms.strategy_ms, 'number');
+  assert.equal(typeof res1.timings_ms.cpe_ms, 'number');
+  assert.equal(res1.timings_ms.session_reused, false);
+  assert.equal(browser1.isContextClosed(), true);
+  assert.equal(browser1.isClosed(), true);
+
+  // Verify route handler aborts regular images/fonts/media but continues captcha images & scripts.
+  assert.equal(routeHandlers1.length, 1);
+  const routeDecisions = [];
+  const makeRoute = (resourceType, url) => ({
+    request: () => ({ resourceType: () => resourceType, url: () => url }),
+    abort: async () => routeDecisions.push(['abort', resourceType, url]),
+    continue: async () => routeDecisions.push(['continue', resourceType, url]),
+  });
+  await routeHandlers1[0](makeRoute('image', 'https://sunat.gob.pe/logo.png'));
+  await routeHandlers1[0](makeRoute('font', 'https://sunat.gob.pe/font.woff2'));
+  await routeHandlers1[0](makeRoute('image', 'https://sunat.gob.pe/captcha?id=1'));
+  await routeHandlers1[0](makeRoute('script', 'https://sunat.gob.pe/app.js'));
+  assert.deepEqual(routeDecisions, [
+    ['abort', 'image', 'https://sunat.gob.pe/logo.png'],
+    ['abort', 'font', 'https://sunat.gob.pe/font.woff2'],
+    ['continue', 'image', 'https://sunat.gob.pe/captcha?id=1'],
+    ['continue', 'script', 'https://sunat.gob.pe/app.js'],
+  ]);
+
+  // 2. CPE Recibidos throws not_found -> falls back to GRE Wizard.
+  const browser2 = createFakeBrowser([]);
+  const calls2 = [];
+  const res2 = await lookupDocument(
+    { credentials: creds, document: doc, strategy: 'auto' },
+    {
+      browserFactory: async () => browser2,
+      loginFn: async () => { calls2.push('login'); },
+      cpeFn: async () => {
+        calls2.push('cpe');
+        throw new SunatError('not_found', 'Not in CPE');
+      },
+      greFn: async () => {
+        calls2.push('gre');
+        return { document_number: 'F001-10', items: [{ description: 'Test' }] };
+      },
+    }
+  );
+  assert.deepEqual(calls2, ['login', 'cpe', 'gre']);
+  assert.equal(res2.strategy_used, 'gre_wizard');
+  assert.equal(typeof res2.timings_ms.cpe_ms, 'number');
+  assert.equal(typeof res2.timings_ms.gre_ms, 'number');
+  assert.equal(browser2.isContextClosed(), true);
+  assert.equal(browser2.isClosed(), true);
 });

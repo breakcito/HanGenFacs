@@ -4,7 +4,11 @@ const crypto = require('node:crypto');
 const http = require('node:http');
 const { parseUblDocument } = require('./ublParser');
 const { SunatError } = require('./sunat/errors');
-const { lookupDocument, VALID_STRATEGIES } = require('./sunat/lookupOrchestrator');
+const {
+  lookupDocument,
+  closeSharedBrowser,
+  VALID_STRATEGIES,
+} = require('./sunat/lookupOrchestrator');
 
 const DEFAULT_MAX_BODY_BYTES = 10 * 1024 * 1024;
 const DEFAULT_MAX_CONCURRENT_LOOKUPS = 2;
@@ -340,6 +344,7 @@ function createApp(options = {}) {
             path,
             status_code: 200,
             duration_ms: Date.now() - startMs,
+            ...(result.timings_ms ? { timings_ms: result.timings_ms } : {}),
             strategy_requested: strategy,
             strategy_used: result.strategy_used,
             ruc: credentials.ruc,
@@ -438,8 +443,18 @@ function startServer(options = {}) {
 
 if (require.main === module) {
   startServer()
-    .then(({ host, port }) => {
+    .then(({ host, port, close }) => {
       defaultLog('info', { event: 'server_started', host, port });
+
+      const shutdown = (signal) => {
+        defaultLog('info', { event: 'server_stopping', signal });
+        Promise.allSettled([close(), closeSharedBrowser()]).finally(() => {
+          process.exit(0);
+        });
+      };
+
+      process.once('SIGTERM', () => shutdown('SIGTERM'));
+      process.once('SIGINT', () => shutdown('SIGINT'));
     })
     .catch((err) => {
       defaultLog('error', { event: 'server_start_failed', message: err.message });
